@@ -9,7 +9,7 @@
 #include <Preferences.h> // 轉速、轉向、電流存在 Flash (NVS)，斷電後保留
 
 // =================【 韌體版本 】=================
-const char* FW_VERSION = "v1.15.0";       // 每次更新韌體時請遞增
+const char* FW_VERSION = "v1.16.0";       // 每次更新韌體時請遞增
 const char* FW_BUILD   = __DATE__ " " __TIME__; // 編譯時間 (自動產生)
 
 // =================【 自發 Wi-Fi 熱點與硬體常數設定 】=================
@@ -632,13 +632,20 @@ void handleRoot() {
   // 把目前的轉向、計時器、電流與運轉狀態帶給網頁，開啟頁面時直接顯示正確狀態
   char stateJson[224];
   snprintf(stateJson, sizeof(stateJson),
-           "{\"dir\":%d,\"t_h\":%d,\"t_m\":%d,\"t_s\":%d,\"ma\":%u,\"ramp\":%.1f,\"run\":%s,\"presets\":[%g,%g,%g]}",
+           "{\"dir\":%d,\"t_h\":%d,\"t_m\":%d,\"t_s\":%d,\"ma\":%u,\"ramp\":%.1f,\"run\":%s,\"moving\":%s,\"presets\":[%g,%g,%g]}",
            targetDirection, tempHour, tempMin, tempSec, currentMA, rampSec, isRunning ? "true" : "false",
+           (stepper && stepper->isRunning()) ? "true" : "false",
            presetRpm[0], presetRpm[1], presetRpm[2]);
   page.replace("{/*SERVER_STATE*/}", stateJson);
   
+  server.sendHeader("Cache-Control", "no-store");  // 更新韌體後不要沿用瀏覽器快取的舊頁面
   server.send(200, "text/html", page); 
 }
+
+// STOP 的紀錄 (都在互斥鎖內存取)
+uint32_t stopCount = 0;          // 收到 STOP 的次數：START 帶著舊次數，代表按下之後有別人按過 STOP
+uint32_t recentStopIds[4] = {};  // 最近處理過的 STOP 編號：網頁重送同一次 STOP 時不重複執行
+uint8_t recentStopIdx = 0;
 
 // 即時狀態 (網頁每秒輪詢一次)。
 // 取代原本的 SSE：WebServer 一次只能處理一個連線，SSE 每次送完就斷線重連，瀏覽器會一直出現連線錯誤
@@ -670,8 +677,14 @@ void handleStatus() {
   json += "\"sg\":" + String(sgValue) + ",";
   json += "\"sg_base\":" + String(sgBaseline) + ",";
   json += "\"sg_pct\":" + String(sgPct) + ",";
-  // 目前的倒數設定：網頁輸入被拒絕時還原成這個值 (另一個分頁改過也能對上)
+  // 目前的倒數設定：讓所有分頁同步，網頁輸入被拒絕時也還原成這個值
   json += "\"t_h\":" + String(tempHour) + ",\"t_m\":" + String(tempMin) + ",\"t_s\":" + String(tempSec) + ",";
+  // 其他設定也一起回報，讓所有分頁同步
+  char cfg[96];
+  snprintf(cfg, sizeof(cfg), "\"ma\":%u,\"ramp\":%.1f,\"presets\":[%g,%g,%g],",
+           currentMA, rampSec, presetRpm[0], presetRpm[1], presetRpm[2]);
+  json += cfg;
+  json += "\"stops\":" + String(stopCount) + ",";
   // 接線警告欄也用來顯示「驅動器設定未確認」(短路警告優先)
   // 優先順序：安全監控未啟動 > 短路 > 設定未確認
   String alert = wiringAlert;
@@ -755,17 +768,21 @@ void handleDiag() {
   server.send(200, "text/plain", out);
 }
 
-// 讀取 rpm 參數：非數字、0 或負數視為無效並保留原值，其餘限制在 MIN~MAX 之間
-bool parseRpmArg() {
-  if (!server.hasArg("rpm")) return true;
-  float v = server.arg("rpm").toFloat();
-  if (!(v > 0.0f)) return false;  // toFloat() 解析失敗時回傳 0；NaN 也會在這裡被擋下
-  targetRPM = constrain(v, MIN_ALLOWED_RPM, MAX_ALLOWED_RPM);
+// 讀取浮點數參數：整段都必須是有效的有限數值。
+// toFloat() 會接受 "nan" 與 "12abc"，而 NaN 和上下限比大小都不成立，會通過一般的範圍檢查
+bool parseFloatArg(const char* name, float &out) {
+  String v = server.arg(name);
+  v.trim();
+  if (v.length() == 0) return false;
+  char* end = nullptr;
+  float f = strtof(v.c_str(), &end);
+  if (*end != '\0' || !isfinite(f)) return false;
+  out = f;
   return true;
 }
 
-// 讀取倒數欄位：沒有這個參數時保留原值；空白視為 0；其他只接受 1 ~ 7 位數字
-bool parseTimerArg(const char* name, long &out) {
+// 讀取整數參數 (倒數、電流)：沒有這個參數時保留原值；空白視為 0；其他只接受 1 ~ 7 位數字
+bool parseUintArg(const char* name, long &out) {
   if (!server.hasArg(name)) return true;
   String v = server.arg(name);
   v.trim();
@@ -781,9 +798,17 @@ bool parseTimerArg(const char* name, long &out) {
 void handleAPI() {
   // 儲存快捷鍵：/api?preset=0&set=150
   if (server.hasArg("preset")) {
-    int i = server.arg("preset").toInt();
-    float v = server.arg("set").toFloat();
-    if (i < 0 || i >= PRESET_COUNT || !(v > 0.0f)) {
+    // 快捷鍵單獨處理：不能和其他設定一起送，否則其他參數會被忽略卻回報成功
+    for (const char* other : { "rpm", "dir", "ramp", "ma", "t_h", "t_m", "t_s" }) {
+      if (server.hasArg(other)) {
+        reply(400, "text/plain", "Preset must be sent alone");
+        return;
+      }
+    }
+    String idx = server.arg("preset");
+    int i = (idx.length() == 1) ? idx[0] - '0' : -1;
+    float v = 0.0f;
+    if (i < 0 || i >= PRESET_COUNT || !parseFloatArg("set", v) || !(v > 0.0f)) {
       reply(400, "text/plain", "Invalid preset");
       return;
     }
@@ -798,7 +823,7 @@ void handleAPI() {
   long newH = tempHour, newM = tempMin, newS = tempSec;
   if (timerArg) {
     // 只接受空白 (= 0) 或 0 ~ 7 位數的正整數：toInt() 會把 "0.5" 當成 0、"1e2" 當成 1 卻回報成功
-    if (!parseTimerArg("t_h", newH) || !parseTimerArg("t_m", newM) || !parseTimerArg("t_s", newS)) {
+    if (!parseUintArg("t_h", newH) || !parseUintArg("t_m", newM) || !parseUintArg("t_s", newS)) {
       reply(400, "text/plain", "Timer values must be whole numbers");
       return;
     }
@@ -809,18 +834,37 @@ void handleAPI() {
     }
   }
 
+  // 先檢查全部參數，都有效才開始套用：避免前面的已生效、後面的卻被拒絕
+  long newMA = currentMA;
   if (server.hasArg("ma")) {
-    long ma = server.arg("ma").toInt();
-    if (ma < MIN_CURRENT_MA || ma > MAX_CURRENT_MA) {
+    if (!parseUintArg("ma", newMA) || newMA < MIN_CURRENT_MA || newMA > MAX_CURRENT_MA) {
       reply(400, "text/plain", "Current must be " + String(MIN_CURRENT_MA) + "-" + String(MAX_CURRENT_MA) + " mA");
       return;
     }
+  }
+  float newRamp = rampSec;
+  if (server.hasArg("ramp") && (!parseFloatArg("ramp", newRamp) || newRamp < MIN_RAMP_SEC || newRamp > MAX_RAMP_SEC)) {
+    reply(400, "text/plain", "Ramp time must be " + String(MIN_RAMP_SEC, 1) + "-" + String(MAX_RAMP_SEC, 0) + " s");
+    return;
+  }
+  float newRpm = targetRPM;
+  if (server.hasArg("rpm") && (!parseFloatArg("rpm", newRpm) || !(newRpm > 0.0f))) {
+    reply(400, "text/plain", "Invalid rpm");
+    return;
+  }
+  String dirArg = server.arg("dir");
+  if (server.hasArg("dir") && dirArg != "1" && dirArg != "-1") {
+    reply(400, "text/plain", "Invalid dir");
+    return;
+  }
+
+  if (server.hasArg("ma")) {
     // 運轉中突然改變電流可能失步，只允許完全停止時修改 (按 STOP 後的減速期間也不行)
     if (isRunning || (stepper && stepper->isRunning())) {
       reply(409, "text/plain", "Wait until the motor has fully stopped before changing current");
       return;
     }
-    currentMA = ma;
+    currentMA = newMA;
     driver.rms_current(currentMA);
     markSettingsDirty();
     // 電流暫存器無法讀回，用整批重寫 + 寫入計數確認晶片收到，確認後才回報成功
@@ -831,21 +875,10 @@ void handleAPI() {
     }
   }
   // 加減速時間運轉中也可修改，下方 updateMotorParameters() 會立即套用
-  if (server.hasArg("ramp")) {
-    float r = server.arg("ramp").toFloat();
-    if (r < MIN_RAMP_SEC || r > MAX_RAMP_SEC) {
-      reply(400, "text/plain", "Ramp time must be " + String(MIN_RAMP_SEC, 1) + "-" + String(MAX_RAMP_SEC, 0) + " s");
-      return;
-    }
-    rampSec = r;
-    markSettingsDirty();
-  }
-  if (!parseRpmArg()) {
-    reply(400, "text/plain", "Invalid rpm");
-    return;
-  }
-  if (server.hasArg("rpm") || server.hasArg("dir")) markSettingsDirty();
-  if (server.hasArg("dir")) targetDirection = (server.arg("dir").toInt() == -1) ? -1 : 1;
+  if (server.hasArg("ramp")) rampSec = newRamp;
+  if (server.hasArg("rpm")) targetRPM = constrain(newRpm, MIN_ALLOWED_RPM, MAX_ALLOWED_RPM);
+  if (server.hasArg("dir")) targetDirection = (dirArg == "-1") ? -1 : 1;
+  if (server.hasArg("ramp") || server.hasArg("rpm") || server.hasArg("dir")) markSettingsDirty();
   if (timerArg) {
     tempHour = newH; tempMin = newM; tempSec = newS;
     timerDuration = ((unsigned long)tempHour * 3600 + (unsigned long)tempMin * 60 + (unsigned long)tempSec) * 1000UL;
@@ -875,6 +908,16 @@ void handleStart() {
     reply(200, "text/plain", "Already running");
     return;
   }
+  // 按 STOP 後還在減速：不接受 START，避免連點 STOP (或其他手機的舊畫面) 讓馬達又轉起來
+  if (stepper->isRunning()) {
+    reply(409, "text/plain", "Motor is still stopping. Wait until it has fully stopped.");
+    return;
+  }
+  // 網頁按下 START 後，別的手機按了 STOP (倒數也已清除)：不要用已經改變的設定啟動
+  if (server.hasArg("stops") && strtoul(server.arg("stops").c_str(), nullptr, 10) != stopCount) {
+    reply(409, "text/plain", "STOP was pressed on another page. Check the settings, then press START again.");
+    return;
+  }
   // START 一律使用裝置目前的目標轉速，不接受網頁帶來的 rpm：
   // 很久沒重新整理的舊分頁 (或其他手機) 會帶著舊轉速，把別處剛調低的轉速改回高速。
   // 網頁調整轉速時已即時送出 /api?rpm=，所以這裡不需要
@@ -893,8 +936,21 @@ void handleStart() {
 }
 
 void handleStop() {
+  // 同一次 STOP 的重送 (網頁沒收到回覆)：已經執行過就只回報成功，
+  // 否則會停掉別人在這之後重新啟動的馬達
+  uint32_t id = strtoul(server.arg("id").c_str(), nullptr, 10);
+  if (id != 0) {
+    for (uint32_t done : recentStopIds) {
+      if (done == id) { reply(200, "text/plain", "OK"); return; }
+    }
+    recentStopIds[recentStopIdx] = id;
+    recentStopIdx = (recentStopIdx + 1) % 4;
+  }
+  stopCount++;
   stallState = STALL_OFF;
-  stopMotor();
+  // 已經在減速停止中：只清除倒數，不重算減速度，否則每按一次就從當下轉速重新花 rampSec 秒
+  if (!isRunning && stepper && stepper->isRunning()) clearTimer();
+  else stopMotor();
   reply(200, "text/plain", "OK");
 }
 
