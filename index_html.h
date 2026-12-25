@@ -660,6 +660,12 @@ function applyStatus(o, settingsFresh) {
       mEl.style.color = '';
     }
 
+    // 上次故障停機的原因：故障解除後仍保留，直到下次按 START (和目前的接線警告相同時不重複顯示)
+    var fEl = document.getElementById('fault_alert');
+    var fault = (o.fault && !o.running && o.fault !== o.wiring) ? o.fault : '';
+    fEl.innerText = fault ? '⛔ Stopped by a fault: ' + fault : '';
+    fEl.className = 'wiring-alert' + (fault ? ' fault' : '');
+
     // 接線警告：1 = 疑似線圈開路 (黃)，2 = 短路 (紅，已停機)
     var wEl = document.getElementById('wiring_alert');
     wEl.innerText = o.wiring ? ((o.wiring_level === 2 ? '⛔ ' : '⚠️ ') + o.wiring) : '';
@@ -702,6 +708,7 @@ function applyStatus(o, settingsFresh) {
     </div>
   </div>
   <div id='wiring_alert' class='wiring-alert'></div>
+  <div id='fault_alert' class='wiring-alert' role='alert'></div>
   <div id='stall_alert' class='stall-alert'>&#9940; Motor stalled and was stopped. Clear the jam, then press START.</div>
   
   <div class='row'><span style='color:#a1a1aa; font-size:14px;'>Motor Status</span><span id='status_box'></span></div>

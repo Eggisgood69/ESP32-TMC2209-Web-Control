@@ -9,7 +9,7 @@
 #include <Preferences.h> // 轉速、轉向、電流存在 Flash (NVS)，斷電後保留
 
 // =================【 韌體版本 】=================
-const char* FW_VERSION = "v1.16.0";       // 每次更新韌體時請遞增
+const char* FW_VERSION = "v1.17.0";       // 每次更新韌體時請遞增
 const char* FW_BUILD   = __DATE__ " " __TIME__; // 編譯時間 (自動產生)
 
 // =================【 自發 Wi-Fi 熱點與硬體常數設定 】=================
@@ -94,6 +94,7 @@ String plainTempStatus = "🟢 Temp Normal (< 120 deg C)";
 int tempLevel = 0;           // 0 = 正常, 1 = 過熱預警, 2 = 故障 (過熱關斷 / UART 斷線)
 bool isDriverFault = false;  // 故障時強制停止並禁止啟動，降溫或通訊恢復後自動解除
 String faultMessage = "";    // 故障原因 (啟動被拒時回傳給網頁)
+String lastFault = "";       // 上次故障停機的原因：故障解除後仍保留給網頁顯示，直到下次成功按 START
 String wiringAlert = "";     // 接線警告文字，空字串代表正常
 int wiringLevel = 0;         // 0 = 正常, 1 = 疑似開路 (只警告), 2 = 短路 (停機)
 uint16_t actualCurrentMA = 0; // 驅動器回報的實際電流 (運轉中才有值)
@@ -237,7 +238,7 @@ void applyDriverMode(int microstep, bool spread) {
   delay(10);
   // 讀回確認；失敗時禁止啟動，由 loop() 每秒的檢查重新寫入
   if (isDriverConfigured) isDriverConfigured = configureDriver();
-  if (!isDriverConfigured && isRunning) stopMotor();  // 設定沒寫進驅動器，不啟動
+  if (!isDriverConfigured && isRunning) faultStop(DRIVER_NOT_CONFIGURED_MSG);  // 設定沒寫進驅動器，不啟動
 }
 
 // 依程式保存的副本重寫驅動器全部設定，並確認晶片確實收到。
@@ -334,10 +335,7 @@ void checkTMC2209Temperature() {
       // 設定已遺失：驅動器回到腳位決定的微步 (1/8)，同樣的脈衝會讓馬達快好幾倍，
       // 所以不減速、立即停止脈衝 (含按 STOP 後的減速途中)，並取消待切換的模式與計時器。
       // 設定重新確認後由使用者再按 START
-      isRunning = false;
-      isMicrostepChangePending = false;
-      clearTimer();
-      if (stepper) stepper->forceStop();
+      faultStop("Driver power was lost while the motor was turning.");
     }
     // 等步進脈衝完全停止才重寫：減速途中改微步，轉速會突然跳動。
     // 還在減速時先跳過，下一秒的檢查會再試 (isDriverConfigured 仍為 false)
@@ -610,7 +608,18 @@ void clearTimer() {
   tempHour = tempMin = tempSec = 0;
 }
 
-// 所有停機路徑共用 (STOP、計時結束、故障、驅動器重置、設定失敗)：
+// 故障停機 (過熱、短路、UART 斷線、驅動器重置、設定失敗)：不減速，直接停止步進脈衝 (約 20 ms 內)。
+// 已經按了 STOP、正在減速時發生故障也一樣。
+// 只記錄第一個原因：後續檢查可能換成較籠統的訊息 (例如「設定未確認」)
+void faultStop(const String &reason) {
+  isRunning = false;
+  isMicrostepChangePending = false;
+  clearTimer();
+  if (stepper && stepper->isRunning()) stepper->forceStop();
+  if (lastFault.length() == 0) lastFault = reason;
+}
+
+// 正常停機路徑共用 (STOP、計時結束)，依加減速時間減速：
 // 一律取消待切換的模式並清除計時器，和網頁停止時清空時/分/秒的行為一致，
 // 避免故障解除後再按 START 時，舊的倒數又重新開始
 void stopMotor() {
@@ -685,6 +694,7 @@ void handleStatus() {
            currentMA, rampSec, presetRpm[0], presetRpm[1], presetRpm[2]);
   json += cfg;
   json += "\"stops\":" + String(stopCount) + ",";
+  json += "\"fault\":\"" + lastFault + "\",";
   // 接線警告欄也用來顯示「驅動器設定未確認」(短路警告優先)
   // 優先順序：安全監控未啟動 > 短路 > 設定未確認
   String alert = wiringAlert;
@@ -921,7 +931,8 @@ void handleStart() {
   // START 一律使用裝置目前的目標轉速，不接受網頁帶來的 rpm：
   // 很久沒重新整理的舊分頁 (或其他手機) 會帶著舊轉速，把別處剛調低的轉速改回高速。
   // 網頁調整轉速時已即時送出 /api?rpm=，所以這裡不需要
-  stallState = STALL_OFF;  // 清除上次的卡住狀態
+  stallState = STALL_OFF;  // 清除上次的卡住狀態與故障原因
+  lastFault = "";
   isRunning = true;
   if (stepper) stepper->setCurrentPosition(0);
   
@@ -1043,8 +1054,8 @@ void safetyTick() {
   if (millis() - lastCheck >= 1000) {
     lastCheck = millis();
     checkTMC2209Temperature();
-    if (isDriverFault && isRunning) {
-      stopMotor();
+    if (isDriverFault && (isRunning || (stepper && stepper->isRunning()))) {
+      faultStop(faultMessage);
       Serial.println("⛔ " + faultMessage + " -> motor stopped");
     }
   }
