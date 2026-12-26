@@ -9,7 +9,7 @@
 #include <Preferences.h> // 轉速、轉向、電流存在 Flash (NVS)，斷電後保留
 
 // =================【 韌體版本 】=================
-const char* FW_VERSION = "v1.17.0";       // 每次更新韌體時請遞增
+const char* FW_VERSION = "v1.17.4";       // 每次更新韌體時請遞增
 const char* FW_BUILD   = __DATE__ " " __TIME__; // 編譯時間 (自動產生)
 
 // =================【 自發 Wi-Fi 熱點與硬體常數設定 】=================
@@ -59,6 +59,9 @@ const int stepPin = 14, dirPin = 12, enPin = 13;
 class SafeTMC2209 : public TMC2209Stepper {
   public:
     SafeTMC2209(Stream *serial, float rsense, uint8_t addr) : TMC2209Stepper(serial, rsense, addr) {}
+    // 只清除 GSTAT 指定的位元 (寫 1 清除)。TMCStepper 的 GSTAT(value) 會忽略參數、固定寫 0b111，
+    // 連還沒看過的 reset 旗標也一起清掉，就會漏掉剛發生的斷電
+    void clearGstat(uint8_t mask) { write(0x01, mask); }
   protected:
     uint32_t read(uint8_t addr) override {
       uint8_t request[4] = { TMC2208_SYNC, slave_address, (uint8_t)(addr | TMC_READ), 0x00 };
@@ -103,11 +106,15 @@ uint8_t uartFailCount = 0;   // 連續 UART 失敗次數，避免單次雜訊誤
 // 或中途斷電再恢復時，TMC2209 會回到出廠設定 (1/8 微步、Vref 電流)，實際轉速會和畫面不符，
 // 所以確認前禁止啟動
 bool isDriverConfigured = false;
+uint8_t configGstat = 0;     // 最近一次寫設定時看到的 GSTAT (清除 reset 之前與寫完之後)
 bool isSafetyTaskRunning = false;   // 安全監控任務建立成功；失敗時禁止啟動 (沒有卡住偵測與故障停機)
 const char* SAFETY_TASK_FAILED_MSG = "Safety monitor failed to start. Restart the device.";
 const char* STEPPER_FAILED_MSG = "Step generator failed to start. Restart the device.";
 // 倒數上限 999 時 59 分 59 秒：換成毫秒 (約 36 億) 仍在 32 位元範圍內 (約 1193 小時)
 const uint32_t MAX_TIMER_SEC = 999UL * 3600 + 59 * 60 + 59;
+const char* DRIVER_POWER_LOST_MSG = "Driver power was lost, so the motor was stopped.";
+const char* DRIVER_COMM_LOST_MSG = "Lost communication with the driver, so the motor was stopped.";
+const char* DRIVER_SHUTDOWN_MSG = "The driver shut itself off (overheating or short circuit).";
 const char* DRIVER_NOT_CONFIGURED_MSG = "Driver settings not confirmed (driver power lost or UART error). Retrying...";
 bool isStealthActive = true; // 驅動器實際模式 (DRV_STATUS bit30)，由溫度檢查一併更新
 
@@ -236,9 +243,16 @@ void applyDriverMode(int microstep, bool spread) {
   driver.microsteps(microstep);
   driver.en_spreadCycle(spread);
   delay(10);
-  // 讀回確認；失敗時禁止啟動，由 loop() 每秒的檢查重新寫入
+  // 讀回確認；失敗時禁止啟動，由安全監控任務每秒的檢查重新寫入
+  configGstat = 0;
   if (isDriverConfigured) isDriverConfigured = configureDriver();
-  if (!isDriverConfigured && isRunning) faultStop(DRIVER_NOT_CONFIGURED_MSG);  // 設定沒寫進驅動器，不啟動
+  // 所有運轉中的模式切換都經過這裡，所以在這裡把關：停下的空檔如果斷電過、晶片關閉過輸出，
+  // 或設定沒寫進去，就不再啟動
+  if (isRunning) {
+    if (configGstat & 0x01) faultStop(DRIVER_POWER_LOST_MSG);
+    else if (!isDriverConfigured) faultStop(DRIVER_NOT_CONFIGURED_MSG);
+    else if (configGstat & 0x02) faultStop(DRIVER_SHUTDOWN_MSG);
+  }
 }
 
 // 依程式保存的副本重寫驅動器全部設定，並確認晶片確實收到。
@@ -268,8 +282,13 @@ bool configureDriver() {
   uint8_t before, after, bumps = 0;
   if (!readIfcnt(before, bumps)) return false;
   bumps = 0;  // 讀 before 之前多寫的筆數不影響增量
+  // 先記下並清除 reset 旗標再寫設定，寫完再確認一次：寫到一半又重新上電也看得出來。
+  // drv_err (bit1) 留著不清，由 handleStart() 清除
+  if (!readGstat(configGstat)) return false;
+  // 沒看到 reset 就寫 0 (不清任何位元，只維持寫入筆數)：讀取之後才發生的 reset 不會被抹掉，
+  // 寫完設定後的第二次讀取一定看得到
+  driver.clearGstat(configGstat & 0x01);
   driver.push();
-  driver.GSTAT(0b111);  // 清除 reset 旗標：之後再看到它，就代表驅動器又重新上電過
   if (!readIfcnt(after, bumps)) return false;
   // uint8_t 相減自動處理 255 → 0 的回繞；扣掉讀 after 時為了避開 CRC=0 多寫的筆數
   lastConfigWrites = (uint8_t)(after - before - bumps);
@@ -290,6 +309,10 @@ bool configureDriver() {
          && ((g >> 2) & 1) == isSpreadCycle     // 驅動模式
          && ((g >> 6) & 1) && ((g >> 7) & 1)    // pdn_disable、mstep_reg_select (微步由 UART 決定)
          && !(g & 1);                           // I_scale_analog = 0：電流用內部參考，不受 VREF 旋鈕影響
+  uint8_t gstatAfter;
+  if (!readGstat(gstatAfter)) return false;
+  configGstat |= gstatAfter;
+  if (gstatAfter & 0x01) return false;     // 寫設定期間又重新上電，設定已遺失
   Serial.printf("Driver config %s (GCONF=0x%08lX CHOPCONF=0x%08lX)\n", ok ? "verified" : "MISMATCH",
                 (unsigned long)g, (unsigned long)c);
   return ok;
@@ -302,6 +325,12 @@ bool isAtTargetSpeed(float tolerance) {
   float targetHz = (targetRPM / 60.0f) * MOTOR_STEPS_PER_REV * currentMicrostep;
   float actualHz = abs(stepper->getCurrentSpeedInMilliHz()) / 1000.0f;
   return fabsf(actualHz - targetHz) <= targetHz * tolerance;
+}
+
+// 讀 GSTAT (bit0 reset：驅動器重新上電過；bit1 drv_err：因過熱或短路關閉過輸出)，讀取失敗回傳 false
+bool readGstat(uint8_t &value) {
+  value = driver.GSTAT();
+  return !driver.CRCerror;
 }
 
 void checkTMC2209Temperature() {
@@ -326,8 +355,8 @@ void checkTMC2209Temperature() {
   uartFailCount = 0;
 
   // GSTAT bit0 reset：驅動器重新上電過，所有設定已回到出廠值
-  uint8_t gstat = driver.GSTAT();
-  bool driverWasReset = !driver.CRCerror && (gstat & 0x01);
+  uint8_t gstat;
+  bool driverWasReset = readGstat(gstat) && (gstat & 0x01);
   if (driverWasReset || uartRecovered || !isDriverConfigured) {
     if (isDriverConfigured) Serial.println("⚠️ Driver power was lost -> re-applying settings");
     isDriverConfigured = false;  // 重新寫入並確認前禁止啟動
@@ -335,7 +364,7 @@ void checkTMC2209Temperature() {
       // 設定已遺失：驅動器回到腳位決定的微步 (1/8)，同樣的脈衝會讓馬達快好幾倍，
       // 所以不減速、立即停止脈衝 (含按 STOP 後的減速途中)，並取消待切換的模式與計時器。
       // 設定重新確認後由使用者再按 START
-      faultStop("Driver power was lost while the motor was turning.");
+      faultStop(DRIVER_POWER_LOST_MSG);
     }
     // 等步進脈衝完全停止才重寫：減速途中改微步，轉速會突然跳動。
     // 還在減速時先跳過，下一秒的檢查會再試 (isDriverConfigured 仍為 false)
@@ -524,8 +553,23 @@ void handleSgHistory() {
   reply(200, "application/json", json);
 }
 
+// 確認驅動器讀得到、沒有重新上電、沒有自行關閉輸出；有問題就停機並記錄原因，回傳 false
+bool confirmDriverBeforeRun() {
+  uint8_t g;
+  bool readOk = readGstat(g);
+  if (readOk && !(g & 0x03)) return true;
+  if (!readOk || (g & 0x01)) isDriverConfigured = false;  // 由完整檢查重寫設定
+  faultStop(!readOk ? DRIVER_COMM_LOST_MSG : (g & 0x01) ? DRIVER_POWER_LOST_MSG : DRIVER_SHUTDOWN_MSG);
+  return false;
+}
+
 void applySpeedAndRun() {
   if (!stepper) return;
+  // 切換模式期間倒數已到期：不要再啟動
+  if (isTimerExpired()) { stopMotor(); return; }
+  // 從靜止起轉前最後確認一次驅動器。START、切換模式、切換途中又調回原轉速都會經過這裡：
+  // 停著的空檔可能剛斷電過，而快速檢查只在轉動中執行，等它發現時馬達已經用錯的微步起轉了
+  if (isRunning && !stepper->isRunning() && !confirmDriverBeforeRun()) return;
   resetStallMonitor();
   
   // 計算每秒需要的脈衝數 (浮點數)
@@ -545,6 +589,9 @@ void applySpeedAndRun() {
   stepper->setSpeedInHz(speedHz);
   stepper->setAcceleration(accel); 
   
+  // 上面確認驅動器要花幾毫秒，倒數可能剛好在這期間到期，下令起轉前再看一次
+  if (isTimerExpired()) { stopMotor(); return; }
+
   if (isRunning) {
     if (targetDirection == 1) stepper->runForward();
     else stepper->runBackward();
@@ -595,10 +642,17 @@ void updateMotorParameters() {
     }
     applyDriverMode(optimalMicrostep, wantSpread);
   }
-  // 減速途中又調回原本的區間：取消待切換，直接恢復運轉
+  // 減速途中又調回原本的區間：取消待切換，直接恢復運轉。
+  // 還沒停妥時也先確認驅動器，否則剛斷電過的話，會用錯的微步重新加速
+  bool wasPending = isMicrostepChangePending;
   isMicrostepChangePending = false;
+  if (wasPending && isRunning && stepper->isRunning() && !confirmDriverBeforeRun()) return;
 
   applySpeedAndRun();
+}
+
+bool isTimerExpired() {
+  return isRunning && timerDuration > 0 && millis() - timerStartHour >= timerDuration;
 }
 
 // 停止或計時結束時清除計時器，連同時/分/秒一起歸零，避免下次只改一欄時混入舊值
@@ -928,21 +982,33 @@ void handleStart() {
     reply(409, "text/plain", "STOP was pressed on another page. Check the settings, then press START again.");
     return;
   }
+  // 停止期間驅動器可能斷電又恢復，而每秒的檢查還沒發現：啟動前先確認，設定已遺失就立即重寫
+  uint8_t gstat;
+  if (!readGstat(gstat) || (gstat & 0x01)) {
+    isDriverConfigured = configureDriver();
+    if (!isDriverConfigured) {
+      reply(503, "text/plain", DRIVER_NOT_CONFIGURED_MSG);
+      return;
+    }
+    gstat = configGstat;
+  }
+  // 清除上次留下的 drv_err。故障還在時會清不掉，起轉前的確認會擋下來
+  if (gstat & 0x02) driver.clearGstat(0x02);
   // START 一律使用裝置目前的目標轉速，不接受網頁帶來的 rpm：
   // 很久沒重新整理的舊分頁 (或其他手機) 會帶著舊轉速，把別處剛調低的轉速改回高速。
   // 網頁調整轉速時已即時送出 /api?rpm=，所以這裡不需要
   stallState = STALL_OFF;  // 清除上次的卡住狀態與故障原因
   lastFault = "";
   isRunning = true;
+  timerStartHour = millis();  // 要在啟動前設定：applySpeedAndRun() 會檢查倒數是否到期
   if (stepper) stepper->setCurrentPosition(0);
   
   updateMotorParameters();
-  if (!isRunning) {  // 切換微步/模式時設定沒寫進驅動器
-    reply(503, "text/plain", DRIVER_NOT_CONFIGURED_MSG);
+  if (!isRunning) {  // 切換微步/模式時設定沒寫進驅動器，或驅動器剛好斷電
+    reply(503, "text/plain", lastFault);
     return;
   }
   
-  if (timerDuration > 0) timerStartHour = millis();
   reply(200, "text/plain", "OK");
 }
 
@@ -1041,16 +1107,46 @@ void setup() {
 
 // 安全監控任務：每 10 ms 執行一次
 void safetyTick() {
+  static unsigned long lastCheck = 0;
+  static unsigned long lastFastCheck = 0;
+  static uint8_t gstatFailCount = 0;  // 轉動中連續讀不到 GSTAT 的次數
+
+  // 轉動中每 100 ms 只讀 GSTAT：驅動器斷電又恢復時，馬達會突然加速，不能等每秒的完整檢查
+  if (!stepper || !stepper->isRunning()) {
+    gstatFailCount = 0;
+  } else if (millis() - lastFastCheck >= 100) {
+    lastFastCheck = millis();
+    uint8_t g;
+    if (!readGstat(g)) {
+      // 讀不到就無法知道驅動器是否重新上電過，連續 5 次 (約 0.5 秒) 就停機；單次雜訊不算
+      if (++gstatFailCount >= 5) {
+        isDriverConfigured = false;  // 通訊恢復後由完整檢查重寫設定
+        faultStop(DRIVER_COMM_LOST_MSG);
+      }
+    } else {
+      gstatFailCount = 0;
+      if (g & 0x01) {
+        // 設定已回到出廠值 (微步變成 1/8，同樣的脈衝會快 2 ~ 8 倍)：立即停止，之後由完整檢查重寫設定
+        isDriverConfigured = false;
+        faultStop(DRIVER_POWER_LOST_MSG);
+      } else if (g & 0x02) {
+        // 晶片已因過熱或短路自行關閉輸出：先讀細項 (馬達停止、驅動器停用後旗標可能消失)，
+        // 讀不到細項也一樣停機。旗標留到下次 START 才清除
+        checkTMC2209Temperature();
+        lastCheck = millis();  // 同一輪不再重複做完整檢查，否則 UART 失敗次數會多算
+        faultStop(isDriverFault ? faultMessage : String(DRIVER_SHUTDOWN_MSG));
+      }
+    }
+  }
+
   monitorStall();
 
   if (isMicrostepChangePending && stepper != NULL && !stepper->isRunning()) {
-    applyDriverMode(pendingMicrostep, pendingSpread);
     isMicrostepChangePending = false;
-
-    if (isRunning) applySpeedAndRun(); 
+    applyDriverMode(pendingMicrostep, pendingSpread);  // 發現斷電或設定失敗時會取消運轉
+    if (isRunning) applySpeedAndRun();
   }
 
-  static unsigned long lastCheck = 0;
   if (millis() - lastCheck >= 1000) {
     lastCheck = millis();
     checkTMC2209Temperature();
@@ -1060,9 +1156,7 @@ void safetyTick() {
     }
   }
 
-  if (isRunning && timerDuration > 0 && (millis() - timerStartHour >= timerDuration)) {
-    stopMotor();
-  }
+  if (isTimerExpired()) stopMotor();
 }
 
 void safetyTask(void *) {
