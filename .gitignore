@@ -1,1 +1,8 @@
 secrets.h
+
+# 個人工作規則與 AI 工具的本機設定，只留在自己電腦
+AGENTS.md
+CLAUDE.md
+AGENTS.local.md
+CLAUDE.local.md
+.claude/settings.local.json
